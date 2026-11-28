@@ -354,6 +354,11 @@ def _data_dir() -> str:
     return os.path.join(root, "N.E.K.O", "steam_manager")
 
 
+def data_dir() -> str:
+    """公开的运行数据目录，供价格关注列表等非凭证数据复用同一位置。"""
+    return _data_dir()
+
+
 def _credential_path(name: str) -> str:
     return os.path.join(_data_dir(), name)
 

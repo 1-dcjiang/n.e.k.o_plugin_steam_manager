@@ -19,6 +19,7 @@ v0.4.14 增量深审修复：截图与点击统一到客户区基准（BitBlt �
 v0.4.15 增量深审（A707）修复：设置 DPI 前先查询现状，宿主已感知即算成功、不再打两条误导性警告；客户区宽或高为 0 时直接判“不可用”，不再用 `max(1, …)` 凑出 1×1 截图当成功；只配置 `game_process`（标题留空）时接管也能按进程名绑定目标窗口，标题与进程都为空返回 `WINDOW_TARGET_REQUIRED`；连接阶段断链的提示不再断言“已到达 Steam”，改说无法确认并提示先核实再重发；`tests/test_v0413_regression.py` 更名为 `test_v0414_regression.py`。
 v0.4.16 复查补强：给 DPI 查询 API 补齐 ctypes 签名（HANDLE 是 64 位指针，缺签名会按默认 `c_int` 处理）；纯进程名匹配时跳过同进程的空标题与零客户区 helper 窗口，避免接管绑到看不见的副窗口。
 v0.4.17 增量深审（A794）修复：纯进程名模式授权提示与确认码绑定改用「标题 or 进程名」，两者都空时先拒绝、不再推送空目标授权码；只配 `game_process`、标题键省略时不再套用默认文明6；纯进程名查找优先前台窗口、再取客户区面积最大者；DPI 尝试标志改为完成后置位，`SYSTEM_AWARE` 补混合 DPI 警告；`capture_window_bmp` 用 `try/finally` 释放 DC/位图并统一行数校验；`LOCALAPPDATA` 为空时不再拼出相对路径找运营锁。
+v0.5.0 新增 **Steam 价格监控**：用户只要把游戏名发给 Neko，插件自动解析 AppID 并加入关注；后台按配置间隔查国区价格，降价或达到目标价时主动在对话通知。关注列表原子写入 `%LOCALAPPDATA%\N.E.K.O\steam_manager\price_watches.json`，事件推送成功才确认，失败下轮重试。
 
 ## 功能
 
@@ -38,6 +39,7 @@ v0.4.17 增量深审（A794）修复：纯进程名模式授权提示与确认�
 | `steam_friends` | 好友列表：昵称/SteamID/在线状态，支持昵称过滤 | 需要 STEAM_API_KEY |
 | `steam_reply_friend` | 给好友发消息（steamcommunity 网页聊天，最长 500 字） | 需要 STEAM_API_KEY + steam_cookie.txt |
 | `steam_game_price` | 查询游戏国区价格（现价/原价/折扣），名称或 AppID | 无需凭证 |
+| `steam_price_watch` | 价格监控：`add` 只需游戏名（可选目标价）/ `list` / `remove` / `check`；后台降价主动通知 | 无需凭证 |
 | `steam_promotions` | 查询商店当前特惠/促销游戏 | 无需凭证 |
 | `steam_open_app` | 打开任意游戏/应用：已装启动、未装开商店页 | 无需凭证 |
 
@@ -67,6 +69,25 @@ v0.4.17 增量深审（A794）修复：纯进程名模式授权提示与确认�
 - 用户：**现在什么局面，给点建议** → `game_state_summary()` + `game_capture()`，YUI 基于窗口与画面推理建议
 - 用户：**你来帮我操作** → 确认画面在场后 `take_control(on=true)` 授权，`game_action` 点击/按键/输入
 - 用户：**停止接管** → `take_control(on=false)` 立即交还
+
+## 价格监控用法
+
+- 用户：**帮我盯着 Hades 的价格** → `steam_price_watch(action="add", game="Hades")`
+- 用户：**Hades 降到 50 块提醒我** → `steam_price_watch(action="add", game="Hades", target_price=50)`
+- 用户：**我关注了哪些游戏价格** → `steam_price_watch(action="list")`
+- 用户：**取消监控 Hades** → `steam_price_watch(action="remove", game="Hades")`
+- 用户：**现在查一下价格** → `steam_price_watch(action="check")`
+
+加入后，N.E.K.O 运行期间每 `price_watch_interval_minutes`（默认 10）分钟检查一次国区价格：
+
+- 达到目标价优先提醒，同一目标只提醒一次；改目标价后重新生效
+- 没有目标价时，现价低于上次检查价超过 0.005 元即视为降价；原价/折扣一并显示
+- 一轮多个降价合并成一条通知；通知推送成功后清除待发事件，失败则下轮重试
+- 名称匹配：纯数字按 AppID；名称先做精确匹配，可能匹配多个时返回候选并要求用 AppID 指定，不会擅自选错
+- 商店没有价格数据（未发售/锁区/接口异常）时不产生降价事件，并记录错误供 `list` 查看
+- 最多同时监控 50 个；`STEAM_MANAGER_DATA_DIR` 可覆盖数据目录
+
+限制：Steam 商店接口没有 Webhook/推送，只能在 N.E.K.O 运行时轮询；客户端关闭期间不会检查，下次启动后继续。
 
 ## 账号关联说明
 
@@ -110,6 +131,8 @@ v0.4.17 增量深审（A794）修复：纯进程名模式授权提示与确认�
 | `steam.game_window_title` | `civilization vi` | 游戏助手优先查找的窗口标题片段（不区分大小写）；键存在且留空时不做 PrintWindow 直抓，只截取进程匹配的前台窗口。只配 `game_process` 时本键可留空或省略，不会继续套用默认文明6 |
 | `steam.game_process` | 空 | 可选的窗口进程名精确匹配（不区分大小写），如 `factorio.exe`；切换游戏时建议与标题一并修改。只填这一项（标题留空）时：接管会枚举该进程可见窗口并优先选前台；截图/监控只接受当前在前台的该进程窗口，后台时需先把游戏切到前台 |
 | `steam.require_friend_confirm` | `false` | 设为 `true` 时，所有好友发送（含精确昵称/SteamID）都必须经过用户界面确认码 |
+| `steam.price_watch_enabled` | `true` | 是否启用后台价格轮询；关闭后仍可 `list/remove` 管理已有列表 |
+| `steam.price_watch_interval_minutes` | `10` | 价格检查间隔（分钟），范围 2–1440 |
 | `STEAM_MANAGER_DATA_DIR` | `%LOCALAPPDATA%\N.E.K.O\steam_manager` | 凭证加密存储目录覆盖 |
 | `STEAM_API_KEY` | 无 | 环境变量优先于本地配置文件 |
 

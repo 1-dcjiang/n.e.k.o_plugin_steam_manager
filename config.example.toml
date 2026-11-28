@@ -17,3 +17,13 @@ game_process = ""
 # 可选：true 时所有好友发送都必须用户界面的 6 位确认码，包括精确昵称/SteamID。
 # 缺省 false，保持原有的仅风险分支确认行为。
 require_friend_confirm = false
+
+# Steam 价格监控：用户把游戏名发给 Neko 后加入关注列表，后台定期查国区价格，
+# 降价或达到目标价时主动在对话里通知。关注列表保存在
+# %LOCALAPPDATA%\N.E.K.O\steam_manager\price_watches.json（最多 50 个）。
+# 缺省开启；false 时不再自动轮询，但已有列表仍可用 list/remove 管理。
+price_watch_enabled = true
+
+# 自动检查间隔（分钟），范围 2–1440，缺省 10。
+# Steam 商店接口没有推送/回调，只能轮询；2 分钟已经接近礼貌下限，不建议更低。
+price_watch_interval_minutes = 10

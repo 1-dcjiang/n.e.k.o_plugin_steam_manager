@@ -21,6 +21,7 @@ v0.3.0 起同时充当 **Steam 账号/商店助手**：账户信息、好友列�
 | `steam_friends(steam_id, name_filter)` | 好友列表：昵称/SteamID/在线状态，支持昵称过滤 | 需要 STEAM_API_KEY |
 | `steam_reply_friend(friend, text)` | 给好友发消息（steamcommunity 网页聊天，最长 500 字） | 需要 STEAM_API_KEY + steam_cookie.txt |
 | `steam_game_price(game)` | 查询游戏国区价格（现价/原价/折扣），名称或 AppID | 无需凭证 |
+| `steam_price_watch(action, game, target_price)` | 价格监控：add（游戏名或 AppID，可选目标价）/ list / remove / check；后台降价主动通知 | 无需凭证 |
 | `steam_promotions(limit)` | 查询商店当前特惠/促销游戏（国区首页特色分类） | 无需凭证 |
 | `steam_open_app(game)` | 打开任意游戏/应用：已安装直接启动；未安装打开商店页 | 无需凭证 |
 
@@ -54,6 +55,18 @@ v0.3.0 起同时充当 **Steam 账号/商店助手**：账户信息、好友列�
 4. 用户：停止接管
    - YUI：`take_control(on=false)` → 立即交还
 
+## 价格监控使用流程（示例）
+
+1. 用户：帮我盯着 Hades 的价格
+   - YUI：`steam_price_watch(action="add", game="Hades")` → 解析 AppID 并加入关注
+2. 用户：Hades 降到 50 块提醒我
+   - YUI：`steam_price_watch(action="add", game="Hades", target_price=50)` → 更新目标价
+3. 后台：每 10 分钟查一次国区价格；降价或达到目标价 → 主动推送一条对话通知
+4. 用户：我关注了哪些游戏价格 / 取消监控 Hades / 现在查一下
+   - YUI：`steam_price_watch(action="list" / "remove" / "check", game="Hades")`
+
+名称有歧义时插件返回候选并要求用 AppID 指定，不擅自选错；最多 50 个关注；数据保存在 `%LOCALAPPDATA%\N.E.K.O\steam_manager\price_watches.json`，可用 `STEAM_MANAGER_DATA_DIR` 覆盖目录。Steam 没有推送接口，只能在 N.E.K.O 运行时轮询，客户端关闭期间不检查。
+
 ## 安全边界（重要）
 
 - Steam 侧：只读取本地库元数据与账号昵称；启动/打开游戏必须来自用户明确指令
@@ -82,6 +95,9 @@ game_window_title = "factorio"
 game_process = "factorio.exe"
 # 可选：所有好友发送均要求确认
 require_friend_confirm = false
+# 价格监控：默认开启、每 10 分钟检查一次（范围 2–1440）
+price_watch_enabled = true
+price_watch_interval_minutes = 10
 ```
 
 完整配置注释见仓库根目录的 `config.example.toml`。
