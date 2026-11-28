@@ -1,4 +1,4 @@
-"""steam_manager — Steam 管理 + 游戏助手（v0.5.1）。
+"""steam_manager — Steam 管理 + 游戏助手（v0.5.2）。
 
 安全边界：只读本地库元数据；启动游戏需用户明确指令；截图与行为跟踪
 仅在用户开启监控后运行；键鼠接管（YUI 操作游戏）默认关闭，必须由
@@ -239,6 +239,22 @@ class SteamManagerPlugin(NekoPluginBase):
         )
         return float(minutes * 60)
 
+    def _apply_game_config(self, steam_cfg: dict) -> None:
+        # 只更新配置里明确出现的键，避免 config_change 只带价格字段时清空游戏设置。
+        if "game_process" in steam_cfg:
+            self._game_process = str(steam_cfg.get("game_process") or "").strip()
+        # 配置键存在时，空串也是明确选择：禁用 PrintWindow 直抓，不回退默认文明6。
+        if "game_window_title" in steam_cfg:
+            self._game_window_title = str(steam_cfg.get("game_window_title") or "").strip()
+        elif "game_process" in steam_cfg:
+            # v0.4.17：只填 game_process、连 game_window_title 键都没写时，不应继续
+            # 套用默认 "civilization vi"；否则纯进程名配置会变成“标题+进程”双条件。
+            self._game_window_title = ""
+        if "require_friend_confirm" in steam_cfg:
+            self._require_friend_confirm = _as_bool(
+                steam_cfg.get("require_friend_confirm"), default=False
+            )
+
     def _apply_price_config(self, steam_cfg: dict) -> None:
         self._price_watch_enabled = _as_bool(steam_cfg.get("price_watch_enabled"), default=True)
         self._price_watch_interval_minutes = price_watch.clamp_interval_minutes(
@@ -250,7 +266,17 @@ class SteamManagerPlugin(NekoPluginBase):
         if stop is None:
             stop = self._price_stop = asyncio.Event()
         interval = self._price_interval_seconds()
+        first_round = True
         while not stop.is_set():
+            if first_round:
+                # 启动/配置变更后先让出 5 秒，避免 50 个关注同时打商店形成尖峰。
+                first_round = False
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=min(5.0, interval * 0.5))
+                except asyncio.TimeoutError:
+                    pass
+                if stop.is_set():
+                    break
             try:
                 if getattr(self, "_price_watch_enabled", True) and self._price_store().list():
                     await self._check_price_watches(time_budget=240.0)
@@ -419,7 +445,9 @@ class SteamManagerPlugin(NekoPluginBase):
                 checked += 1
                 try:
                     event = store.record_check(app_id, info)
-                except OSError as exc:
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
                     failures.append(
                         {"app_id": app_id, "name": entry.get("name"), "error": f"保存价格失败：{steam.redact_text(exc, 160)}"}
                     )
@@ -427,9 +455,20 @@ class SteamManagerPlugin(NekoPluginBase):
                 if event:
                     events.append(event)
                 await asyncio.sleep(0.12)
-            delivered = bool(events) and notify and self._push_price_events(events)
+            civ6_late = self._civ6_ops_yield()
+            ack_error = ""
+            if events and notify and not civ6_late:
+                delivered = self._push_price_events(events)
+            else:
+                delivered = False
             if delivered:
-                store.acknowledge(events)
+                try:
+                    store.acknowledge(events)
+                except Exception as exc:
+                    # 推送已成功；确认状态写不进去时不能反过来报“推送失败”，
+                    # 下一轮会按至少一次语义重复提醒。
+                    ack_error = steam.redact_text(exc, 160)
+                    _logger.warning("价格通知已推送，但记录通知状态失败：%s", ack_error)
             return {
                 "checked": checked,
                 "watched": len(entries),
@@ -438,6 +477,8 @@ class SteamManagerPlugin(NekoPluginBase):
                 "pending": len(events) if events and not delivered else 0,
                 "failures": failures,
                 "skipped": skipped,
+                "civ6_yielded": bool(civ6_late),
+                "ack_error": ack_error,
             }
 
     # ══════════ 跨插件优先级：civ6 运营锁让位 ══════════
@@ -493,17 +534,7 @@ class SteamManagerPlugin(NekoPluginBase):
             _logger.warning("读取配置失败，使用默认窗口标题：%s", exc)
             cfg = {}
         steam_cfg = cfg.get("steam") if isinstance(cfg, dict) and isinstance(cfg.get("steam"), dict) else {}
-        self._game_process = str(steam_cfg.get("game_process") or "").strip()
-        # 配置键存在时，空串也是明确选择：禁用 PrintWindow 直抓，不回退默认文明6。
-        if "game_window_title" in steam_cfg:
-            self._game_window_title = str(steam_cfg.get("game_window_title") or "").strip()
-        elif self._game_process:
-            # v0.4.17：只填 game_process、连 game_window_title 键都没写时，不应继续
-            # 套用默认 "civilization vi"；否则纯进程名配置会变成“标题+进程”双条件。
-            self._game_window_title = ""
-        self._require_friend_confirm = _as_bool(
-            steam_cfg.get("require_friend_confirm"), default=False
-        )
+        self._apply_game_config(steam_cfg)
         self._apply_price_config(steam_cfg)
         self._price_check_lock = asyncio.Lock()
         self._steam_path = await asyncio.to_thread(steam.find_steam_path)
@@ -540,6 +571,7 @@ class SteamManagerPlugin(NekoPluginBase):
             return {"status": "error", "error": "CONFIG_READ_FAILED"}
         steam_cfg = cfg.get("steam") if isinstance(cfg, dict) and isinstance(cfg.get("steam"), dict) else {}
         await self._stop_price_task()
+        self._apply_game_config(steam_cfg)
         self._apply_price_config(steam_cfg)
         if self._price_watch_enabled:
             self._ensure_price_task()
@@ -1184,7 +1216,7 @@ class SteamManagerPlugin(NekoPluginBase):
                 result = await self._check_price_watches()
             except Exception as exc:
                 return {"output": f"立即检查失败：{steam.redact_text(exc)}", "is_error": True, "error": "CHECK_FAILED"}
-            if result.get("skipped") == "CIV6_OPS_ACTIVE":
+            if result.get("skipped") == "CIV6_OPS_ACTIVE" or result.get("civ6_yielded"):
                 return {
                     "output": "YUI 正在托管运营《文明6》，价格检查已让位暂停；运营结束后会继续。",
                     "is_error": True,
@@ -1199,6 +1231,8 @@ class SteamManagerPlugin(NekoPluginBase):
             ]
             if result["events"]:
                 lines.append("降价提醒已推送到对话。" if result["delivered"] else "通知推送失败，下轮会自动重试。")
+            if result.get("ack_error"):
+                lines.append("提醒已推送，但记录通知状态失败，下一轮可能重复提醒一次。")
             if result.get("skipped"):
                 lines.append(f"有 {result['skipped']} 个超出本轮时间预算，已顺延到下一轮。")
             if result["failures"]:

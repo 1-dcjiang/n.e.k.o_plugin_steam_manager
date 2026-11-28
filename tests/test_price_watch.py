@@ -297,6 +297,74 @@ def test_entry_run_price_watch_and_alias(tmp_path, monkeypatch) -> None:
     assert "Hades" in listed["output"]
 
 
+def test_load_failure_blocks_writes_when_backup_fails(tmp_path, monkeypatch) -> None:
+    from plugin.plugins.steam_manager import price_watch
+
+    path = tmp_path / "price_watches.json"
+    path.write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(price_watch.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("locked")))
+    store = price_watch.PriceWatchStore(str(path))
+    assert store._write_blocked is True
+    with pytest.raises(OSError):
+        store.add(_info())
+    assert path.exists(), "写盘被阻止时不得覆盖原文件"
+
+
+def test_plugin_check_ack_failure_reports_delivered(tmp_path, monkeypatch) -> None:
+    from plugin.plugins.steam_manager import price_watch
+
+    inst = _plugin(tmp_path)
+    inst._price_watches.add(_info())
+    monkeypatch.setattr(price_watch.steam, "app_price", lambda app_id: _info(price=40.0))
+    monkeypatch.setattr(
+        inst._price_watches, "acknowledge", lambda events: (_ for _ in ()).throw(OSError("disk full"))
+    )
+    result = _run(inst.steam_price_watch(action="check"))
+    assert result["is_error"] is False
+    assert result["check"]["delivered"] is True
+    assert result["check"]["ack_error"]
+    assert "重复提醒" in result["output"]
+    assert inst._price_watches.get("1145360")["pending"] is not None
+
+
+def test_plugin_check_isolation_handles_record_check_value_error(tmp_path, monkeypatch) -> None:
+    from plugin.plugins.steam_manager import price_watch
+
+    inst = _plugin(tmp_path)
+    inst._price_watches.add(_info())
+    monkeypatch.setattr(price_watch.steam, "app_price", lambda app_id: _info(price=40.0))
+    monkeypatch.setattr(
+        inst._price_watches, "record_check", lambda *a: (_ for _ in ()).throw(ValueError("bad discount"))
+    )
+    result = _run(inst.steam_price_watch(action="check"))
+    assert result["is_error"] is False
+    assert result["check"]["events"] == 0
+    assert len(result["check"]["failures"]) == 1
+
+
+def test_plugin_civ6_lock_rechecked_before_push(tmp_path, monkeypatch) -> None:
+    from plugin.plugins.steam_manager import price_watch
+
+    inst = _plugin(tmp_path)
+    inst._price_watches.add(_info())
+    monkeypatch.setattr(price_watch.steam, "app_price", lambda app_id: _info(price=40.0))
+    calls = {"n": 0}
+
+    def _yield_late():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return {"output": "civ6", "is_error": True, "error": "CIV6_OPS_ACTIVE_YIELD"}
+
+    monkeypatch.setattr(inst, "_civ6_ops_yield", _yield_late)
+    result = _run(inst._check_price_watches())
+    assert result["civ6_yielded"] is True
+    assert result["delivered"] is False
+    assert result["pending"] == 1
+    assert len(inst._price_pushes) == 0
+    assert inst._price_watches.get("1145360")["pending"] is not None
+
+
 def test_price_interval_is_clamped_and_data_dir_env(tmp_path, monkeypatch) -> None:
     from plugin.plugins.steam_manager import steam
     from plugin.plugins.steam_manager.price_watch import clamp_interval_minutes, default_store_path
@@ -358,25 +426,86 @@ def test_startup_and_config_change_apply_price_config(tmp_path, monkeypatch) -> 
     monkeypatch.setattr(steam, "find_steam_path", lambda: None)
 
     class _Config:
-        def __init__(self, enabled, minutes):
+        def __init__(self, enabled, minutes, **extra):
             self.enabled = enabled
             self.minutes = minutes
+            self.extra = extra
 
         async def dump(self, **_kwargs):
-            return {"steam": {"price_watch_enabled": self.enabled, "price_watch_interval_minutes": self.minutes}}
+            return {
+                "steam": {
+                    "price_watch_enabled": self.enabled,
+                    "price_watch_interval_minutes": self.minutes,
+                    **self.extra,
+                }
+            }
 
-    inst.config = _Config(True, 2)
+    inst.config = _Config(
+        True, 2, game_process="factorio.exe", game_window_title="factorio", require_friend_confirm=True
+    )
     result = _run(inst.on_startup())
     assert result["status"] == "ready"
     assert inst._price_watch_enabled is True
     assert inst._price_watch_interval_minutes == 2
+    assert inst._game_process == "factorio.exe"
+    assert inst._game_window_title == "factorio"
+    assert inst._require_friend_confirm is True
     assert calls == ["start"]
 
-    inst.config = _Config(False, 5)
+    inst.config = _Config(
+        False, 5, game_process="eldenring.exe", game_window_title="", require_friend_confirm=False
+    )
     result = _run(inst.on_config_change())
     assert result["price_watch_enabled"] is False
     assert result["price_watch_interval_minutes"] == 5
+    assert inst._game_process == "eldenring.exe"
+    assert inst._game_window_title == ""
+    assert inst._require_friend_confirm is False
     assert calls == ["start"]
+
+    # 只带价格字段的 config_change 不应把已有游戏配置清空。
+    inst.config = _Config(True, 7)
+    result = _run(inst.on_config_change())
+    assert result["price_watch_interval_minutes"] == 7
+    assert inst._game_process == "eldenring.exe"
+    assert inst._game_window_title == ""
+    assert inst._require_friend_confirm is False
+
+
+def test_config_change_rebuilds_real_price_task(tmp_path, monkeypatch) -> None:
+    from plugin.plugins.steam_manager import steam
+
+    inst = _plugin(tmp_path)
+    inst._ensure_price_task = type(inst)._ensure_price_task.__get__(inst)
+    monkeypatch.setattr(steam, "find_steam_path", lambda: None)
+
+    class _Config:
+        def __init__(self, minutes):
+            self.minutes = minutes
+
+        async def dump(self, **_kwargs):
+            return {"steam": {"price_watch_enabled": True, "price_watch_interval_minutes": self.minutes}}
+
+    async def _scenario():
+        inst.config = _Config(2)
+        assert inst._ensure_price_task() is True
+        first = inst._price_task
+        assert first is not None
+        await asyncio.sleep(0)
+        result = await inst.on_config_change()
+        assert result["status"] == "reloaded"
+        second = inst._price_task
+        assert second is not None and second is not first
+        assert first.done(), "旧轮询任务应被取消"
+        await asyncio.sleep(0)
+        assert not second.done(), "新轮询任务应仍在运行"
+        second.cancel()
+        try:
+            await second
+        except asyncio.CancelledError:
+            pass
+
+    _run(_scenario())
 
 
 def test_price_watch_loop_runs_and_stops(tmp_path) -> None:

@@ -175,9 +175,18 @@ class PriceWatchStore:
         self.path = path or default_store_path()
         self._lock = threading.RLock()
         self._watches: dict[str, dict] = {}
+        self._write_blocked = False
         self._load()
 
     # ---- 持久化 ----
+
+    def _backup_unreadable(self, reason: object) -> None:
+        """读取失败时先备份原文件；备份也失败则禁止后续写盘，避免覆盖旧数据。"""
+        try:
+            os.replace(self.path, self.path + ".bak")
+        except OSError as exc:
+            self._write_blocked = True
+            _logger.warning("备份无法读取的价格关注列表失败，已禁止写盘：%s（原因：%s）", exc, reason)
 
     def _load(self) -> None:
         if not os.path.isfile(self.path):
@@ -187,14 +196,12 @@ class PriceWatchStore:
                 raw = json.load(fh)
         except ValueError as exc:
             # 损坏的关注列表不能静默当空表：先备份，下一次保存才覆盖。
-            _logger.warning("价格关注列表 JSON 损坏，已备份为 .bak：%s", exc)
-            try:
-                os.replace(self.path, self.path + ".bak")
-            except OSError as backup_exc:
-                _logger.warning("备份损坏的价格关注列表失败：%s", backup_exc)
+            _logger.warning("价格关注列表 JSON 损坏，尝试备份为 .bak：%s", exc)
+            self._backup_unreadable(exc)
             return
         except OSError as exc:
-            _logger.warning("读取价格关注列表失败：%s", exc)
+            _logger.warning("读取价格关注列表失败，尝试备份为 .bak：%s", exc)
+            self._backup_unreadable(exc)
             return
         items = raw.get("watches") if isinstance(raw, dict) else raw
         if not isinstance(items, list):
@@ -234,6 +241,8 @@ class PriceWatchStore:
         return entry
 
     def _save_locked(self) -> None:
+        if getattr(self, "_write_blocked", False):
+            raise OSError("价格关注列表读取失败且无法备份，已阻止写盘以免覆盖旧数据")
         directory = os.path.dirname(self.path) or "."
         os.makedirs(directory, exist_ok=True)
         payload = {
@@ -370,7 +379,7 @@ class PriceWatchStore:
             entry["last_error"] = ""
             entry["last_price_cny"] = current
             entry["last_original_cny"] = _as_float(info.get("original_cny"))
-            entry["last_discount"] = int(info.get("discount") or 0)
+            entry["last_discount"] = int(_as_float(info.get("discount")) or 0)
             lowest = entry.get("lowest_price_cny")
             if current is not None and (lowest is None or current < lowest):
                 entry["lowest_price_cny"] = current
@@ -385,7 +394,7 @@ class PriceWatchStore:
                 "reason": reason,
                 "price_cny": current,
                 "original_cny": _as_float(info.get("original_cny")),
-                "discount": int(info.get("discount") or 0),
+                "discount": int(_as_float(info.get("discount")) or 0),
                 "previous_price_cny": previous,
                 "target_price_cny": target,
                 "free": bool(info.get("free")),

@@ -96,6 +96,7 @@ game_process = "factorio.exe"
 # 可选：所有好友发送均要求确认
 require_friend_confirm = false
 # 价格监控：默认开启、每 10 分钟检查一次（范围 2–1440）
+# 上述配置修改后通过 config_change 热更新；首轮检查最多延迟 5 秒
 price_watch_enabled = true
 price_watch_interval_minutes = 10
 ```
