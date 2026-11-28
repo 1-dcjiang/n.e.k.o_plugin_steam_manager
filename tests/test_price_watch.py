@@ -75,6 +75,8 @@ def test_store_corrupt_json_is_ignored(tmp_path) -> None:
     path.write_text("{not json", encoding="utf-8")
     store = _store(tmp_path)
     assert store.count() == 0
+    assert (tmp_path / "price_watches.json.bak").read_text(encoding="utf-8") == "{not json"
+    assert not path.exists()
     entry, created = store.add(_info())
     assert created is True
     assert json.loads(path.read_text(encoding="utf-8"))["watches"][0]["app_id"] == "1145360"
@@ -132,6 +134,40 @@ def test_free_price_counts_as_zero(tmp_path) -> None:
     assert event["reason"] == "drop"
     assert event["free"] is True
     assert event["price_cny"] == 0.0
+
+
+def test_store_rolls_back_memory_when_save_fails(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path)
+    store.add(_info())
+
+    def _fail():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save_locked", _fail)
+    with pytest.raises(OSError):
+        store.record_check("1145360", _info(price=40.0))
+    entry = store.get("1145360")
+    assert entry["last_price_cny"] == 80.0
+    assert entry["pending"] is None
+
+    with pytest.raises(OSError):
+        store.add(_info(), target_price=50.0)
+    assert store.get("1145360")["target_price_cny"] is None
+
+    with pytest.raises(OSError):
+        store.remove("Hades")
+    assert store.count() == 1
+
+
+def test_store_acknowledge_rolls_back_when_save_fails(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path)
+    store.add(_info())
+    event = store.record_check("1145360", _info(price=40.0))
+
+    monkeypatch.setattr(store, "_save_locked", lambda: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        store.acknowledge([event])
+    assert store.get("1145360")["pending"]["event_id"] == event["event_id"]
 
 
 def test_resolve_game_exact_and_ambiguous() -> None:
@@ -271,3 +307,100 @@ def test_price_interval_is_clamped_and_data_dir_env(tmp_path, monkeypatch) -> No
 
     monkeypatch.setattr(steam, "_data_dir", lambda: str(tmp_path))
     assert default_store_path() == os.path.join(str(tmp_path), "price_watches.json")
+
+
+def test_plugin_check_isolates_attribute_error(tmp_path, monkeypatch) -> None:
+    from plugin.plugins.steam_manager import price_watch
+
+    inst = _plugin(tmp_path)
+    inst._price_watches.add(_info(app_id="1", name="Bad JSON"))
+    inst._price_watches.add(_info(app_id="2", name="Good Game"))
+
+    def _price(app_id):
+        if app_id == "1":
+            raise AttributeError("'NoneType' object has no attribute 'get'")
+        return _info(app_id="2", name="Good Game", price=40.0)
+
+    monkeypatch.setattr(price_watch.steam, "app_price", _price)
+    result = _run(inst.steam_price_watch(action="check"))
+    assert result["check"]["checked"] == 1
+    assert result["check"]["events"] == 1
+    assert result["check"]["delivered"] is True
+    assert len(result["check"]["failures"]) == 1
+    assert "NoneType" in result["check"]["failures"][0]["error"]
+    assert inst._price_watches.get("2")["pending"] is None
+
+
+def test_plugin_civ6_lock_yields_and_keeps_pending(tmp_path, monkeypatch) -> None:
+    inst = _plugin(tmp_path)
+    inst._price_watches.add(_info())
+    event = inst._price_watches.record_check("1145360", _info(price=40.0))
+    assert event and inst._price_watches.get("1145360")["pending"]
+
+    monkeypatch.setattr(
+        inst, "_civ6_ops_yield", lambda: {"output": "civ6", "is_error": True, "error": "CIV6_OPS_ACTIVE_YIELD"}
+    )
+    result = _run(inst.steam_price_watch(action="check"))
+    assert result["error"] == "CIV6_OPS_ACTIVE_YIELD"
+    assert inst._price_watches.get("1145360")["pending"]["event_id"] == event["event_id"]
+    assert len(inst._price_pushes) == 0
+
+
+def test_startup_and_config_change_apply_price_config(tmp_path, monkeypatch) -> None:
+    from plugin.plugins.steam_manager import steam
+
+    inst = _plugin(tmp_path)
+    inst._game_process = ""
+    inst._game_window_title = ""
+    inst._require_friend_confirm = False
+    calls = []
+    inst._ensure_price_task = lambda: calls.append("start") or True
+    monkeypatch.setattr(steam, "find_steam_path", lambda: None)
+
+    class _Config:
+        def __init__(self, enabled, minutes):
+            self.enabled = enabled
+            self.minutes = minutes
+
+        async def dump(self, **_kwargs):
+            return {"steam": {"price_watch_enabled": self.enabled, "price_watch_interval_minutes": self.minutes}}
+
+    inst.config = _Config(True, 2)
+    result = _run(inst.on_startup())
+    assert result["status"] == "ready"
+    assert inst._price_watch_enabled is True
+    assert inst._price_watch_interval_minutes == 2
+    assert calls == ["start"]
+
+    inst.config = _Config(False, 5)
+    result = _run(inst.on_config_change())
+    assert result["price_watch_enabled"] is False
+    assert result["price_watch_interval_minutes"] == 5
+    assert calls == ["start"]
+
+
+def test_price_watch_loop_runs_and_stops(tmp_path) -> None:
+    inst = _plugin(tmp_path)
+    counts = {"check": 0}
+
+    class _Store:
+        def list(self):
+            return [{"app_id": "1"}]
+
+    async def _check(**_kwargs):
+        counts["check"] += 1
+
+    inst._price_store = lambda: _Store()
+    inst._check_price_watches = _check
+    inst._price_interval_seconds = lambda: 0.01
+    inst._price_stop = asyncio.Event()
+    inst._price_watch_enabled = True
+
+    async def _run_loop():
+        task = asyncio.create_task(inst._price_watch_loop())
+        await asyncio.sleep(0.05)
+        inst._price_stop.set()
+        await asyncio.wait_for(task, timeout=1.0)
+
+    _run(_run_loop())
+    assert counts["check"] >= 1

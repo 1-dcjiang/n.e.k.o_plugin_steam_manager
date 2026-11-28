@@ -61,7 +61,7 @@ v0.3.0 起同时充当 **Steam 账号/商店助手**：账户信息、好友列�
    - YUI：`steam_price_watch(action="add", game="Hades")` → 解析 AppID 并加入关注
 2. 用户：Hades 降到 50 块提醒我
    - YUI：`steam_price_watch(action="add", game="Hades", target_price=50)` → 更新目标价
-3. 后台：每 10 分钟查一次国区价格；降价或达到目标价 → 主动推送一条对话通知
+3. 后台：按配置间隔（默认 10 分钟）查一次国区价格；降价或达到目标价 → 主动推送一条对话通知；civ6 运营托管期间让位，事件保留到下一轮
 4. 用户：我关注了哪些游戏价格 / 取消监控 Hades / 现在查一下
    - YUI：`steam_price_watch(action="list" / "remove" / "check", game="Hades")`
 

@@ -20,6 +20,7 @@ v0.4.15 增量深审（A707）修复：设置 DPI 前先查询现状，宿主已
 v0.4.16 复查补强：给 DPI 查询 API 补齐 ctypes 签名（HANDLE 是 64 位指针，缺签名会按默认 `c_int` 处理）；纯进程名匹配时跳过同进程的空标题与零客户区 helper 窗口，避免接管绑到看不见的副窗口。
 v0.4.17 增量深审（A794）修复：纯进程名模式授权提示与确认码绑定改用「标题 or 进程名」，两者都空时先拒绝、不再推送空目标授权码；只配 `game_process`、标题键省略时不再套用默认文明6；纯进程名查找优先前台窗口、再取客户区面积最大者；DPI 尝试标志改为完成后置位，`SYSTEM_AWARE` 补混合 DPI 警告；`capture_window_bmp` 用 `try/finally` 释放 DC/位图并统一行数校验；`LOCALAPPDATA` 为空时不再拼出相对路径找运营锁。
 v0.5.0 新增 **Steam 价格监控**：用户只要把游戏名发给 Neko，插件自动解析 AppID 并加入关注；后台按配置间隔查国区价格，降价或达到目标价时主动在对话通知。关注列表原子写入 `%LOCALAPPDATA%\N.E.K.O\steam_manager\price_watches.json`，事件推送成功才确认，失败下轮重试。
+v0.5.1 按深审报告补强：单个游戏异常不再中断整轮（`AttributeError` 等也记录并继续）；civ6 运营锁期间价格检查与通知让位；配置热更新 `config_change` 立即生效；写盘失败回滚内存；损坏关注列表备份为 `.bak`；检查按 45s 预算与 0.12s 间隔节流，超出顺延下轮；补生命周期与回滚测试。
 
 ## 功能
 
@@ -87,7 +88,7 @@ v0.5.0 新增 **Steam 价格监控**：用户只要把游戏名发给 Neko，插
 - 商店没有价格数据（未发售/锁区/接口异常）时不产生降价事件，并记录错误供 `list` 查看
 - 最多同时监控 50 个；`STEAM_MANAGER_DATA_DIR` 可覆盖数据目录
 
-限制：Steam 商店接口没有 Webhook/推送，只能在 N.E.K.O 运行时轮询；客户端关闭期间不会检查，下次启动后继续。
+限制：Steam 商店接口没有 Webhook/推送，只能在 N.E.K.O 运行时轮询；客户端关闭期间不会检查，下次启动后继续。civ6 运营托管期间价格检查让位暂停，待发事件保留，运营结束后继续推送。配置开关/间隔修改会在 `config_change` 时立即重建轮询任务，不需要重启插件。
 
 ## 账号关联说明
 
@@ -131,8 +132,8 @@ v0.5.0 新增 **Steam 价格监控**：用户只要把游戏名发给 Neko，插
 | `steam.game_window_title` | `civilization vi` | 游戏助手优先查找的窗口标题片段（不区分大小写）；键存在且留空时不做 PrintWindow 直抓，只截取进程匹配的前台窗口。只配 `game_process` 时本键可留空或省略，不会继续套用默认文明6 |
 | `steam.game_process` | 空 | 可选的窗口进程名精确匹配（不区分大小写），如 `factorio.exe`；切换游戏时建议与标题一并修改。只填这一项（标题留空）时：接管会枚举该进程可见窗口并优先选前台；截图/监控只接受当前在前台的该进程窗口，后台时需先把游戏切到前台 |
 | `steam.require_friend_confirm` | `false` | 设为 `true` 时，所有好友发送（含精确昵称/SteamID）都必须经过用户界面确认码 |
-| `steam.price_watch_enabled` | `true` | 是否启用后台价格轮询；关闭后仍可 `list/remove` 管理已有列表 |
-| `steam.price_watch_interval_minutes` | `10` | 价格检查间隔（分钟），范围 2–1440 |
+| `steam.price_watch_enabled` | `true` | 是否启用后台价格轮询；关闭后仍可 `list/remove` 管理已有列表；修改后 `config_change` 立即生效 |
+| `steam.price_watch_interval_minutes` | `10` | 价格检查间隔（分钟），范围 2–1440；修改后立即重建轮询任务 |
 | `STEAM_MANAGER_DATA_DIR` | `%LOCALAPPDATA%\N.E.K.O\steam_manager` | 凭证加密存储目录覆盖 |
 | `STEAM_API_KEY` | 无 | 环境变量优先于本地配置文件 |
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
 import threading
@@ -23,6 +24,8 @@ try:  # 宿主按包加载；pytest 直接收集插件根目录时退化为顶�
     from . import steam
 except ImportError:  # pragma: no cover - 仅测试收集模式
     import steam  # type: ignore[no-redef]
+
+_logger = logging.getLogger("N.E.K.O.Plugin_steam_manager.price_watch")
 
 SCHEMA_VERSION = 1
 DEFAULT_INTERVAL_MINUTES = 10
@@ -138,14 +141,16 @@ def resolve_game(
             info["name"] = chosen.get("name") or query
         return info
     if chosen.get("price_cny") is not None or chosen.get("free"):
+        price = _as_float(chosen.get("price_cny"))
+        free = bool(chosen.get("free")) or price == 0.0
         return {
             "app_id": app_id,
             "name": chosen.get("name") or query,
             "price_cny": chosen.get("price_cny"),
             "original_cny": chosen.get("original_cny"),
             "discount": int(chosen.get("discount") or 0),
-            "free": False,
-            "price_known": chosen.get("price_cny") is not None,
+            "free": free,
+            "price_known": price is not None or free,
         }
     raise PriceWatchError("NOT_FOUND", f"找到「{chosen.get('name') or query}」，但商店没有返回价格数据。")
 
@@ -180,10 +185,20 @@ class PriceWatchStore:
         try:
             with open(self.path, encoding="utf-8", errors="replace") as fh:
                 raw = json.load(fh)
-        except (OSError, ValueError):
+        except ValueError as exc:
+            # 损坏的关注列表不能静默当空表：先备份，下一次保存才覆盖。
+            _logger.warning("价格关注列表 JSON 损坏，已备份为 .bak：%s", exc)
+            try:
+                os.replace(self.path, self.path + ".bak")
+            except OSError as backup_exc:
+                _logger.warning("备份损坏的价格关注列表失败：%s", backup_exc)
+            return
+        except OSError as exc:
+            _logger.warning("读取价格关注列表失败：%s", exc)
             return
         items = raw.get("watches") if isinstance(raw, dict) else raw
         if not isinstance(items, list):
+            _logger.warning("价格关注列表结构无效，忽略本次加载")
             return
         for item in items:
             cleaned = self._normalize_entry(item)
@@ -236,6 +251,17 @@ class PriceWatchStore:
         except OSError:
             pass
 
+    def _save_entry_locked(self, app_id: str, snapshot: dict | None) -> None:
+        """写盘失败时回滚这一条内存记录，避免内存与磁盘不一致。"""
+        try:
+            self._save_locked()
+        except OSError:
+            if snapshot is None:
+                self._watches.pop(app_id, None)
+            else:
+                self._watches[app_id] = snapshot
+            raise
+
     # ---- 查询/变更 ----
 
     def list(self) -> list[dict]:
@@ -262,11 +288,12 @@ class PriceWatchStore:
         with self._lock:
             existing = self._watches.get(app_id)
             if existing is not None:
+                snapshot = copy.deepcopy(existing)
                 if target_price is not None:
                     existing["target_price_cny"] = float(target_price)
                     existing["target_notified"] = False
                 existing["active"] = True
-                self._save_locked()
+                self._save_entry_locked(app_id, snapshot)
                 return copy.deepcopy(existing), False
             if len(self._watches) >= MAX_WATCHES:
                 raise PriceWatchError("WATCH_LIMIT", f"最多同时监控 {MAX_WATCHES} 个游戏，请先移除不需要的。")
@@ -289,7 +316,7 @@ class PriceWatchStore:
                 "pending": None,
             }
             self._watches[app_id] = entry
-            self._save_locked()
+            self._save_entry_locked(app_id, None)
             return copy.deepcopy(entry), True
 
     def set_target(self, app_id: str, target_price: float | None) -> dict | None:
@@ -297,9 +324,10 @@ class PriceWatchStore:
             entry = self._watches.get(str(app_id).strip())
             if entry is None:
                 return None
+            snapshot = copy.deepcopy(entry)
             entry["target_price_cny"] = float(target_price) if target_price is not None else None
             entry["target_notified"] = False
-            self._save_locked()
+            self._save_entry_locked(entry["app_id"], snapshot)
             return copy.deepcopy(entry)
 
     def record_error(self, app_id: str, message: str) -> None:
@@ -307,9 +335,10 @@ class PriceWatchStore:
             entry = self._watches.get(str(app_id).strip())
             if entry is None:
                 return
+            snapshot = copy.deepcopy(entry)
             entry["last_checked_at"] = _iso_now()
             entry["last_error"] = _clean_text(message, 180)
-            self._save_locked()
+            self._save_entry_locked(entry["app_id"], snapshot)
 
     def record_check(self, app_id: str, info: dict) -> dict | None:
         """记录一次成功查询；产生降价/目标价事件时返回事件并挂起待通知。"""
@@ -321,11 +350,12 @@ class PriceWatchStore:
             if isinstance(pending, dict) and pending.get("event_id"):
                 return copy.deepcopy(pending)
 
+            snapshot = copy.deepcopy(entry)
             current = effective_price(info)
             if current is None and not info.get("free"):
                 entry["last_checked_at"] = _iso_now()
                 entry["last_error"] = "NO_PRICE"
-                self._save_locked()
+                self._save_entry_locked(entry["app_id"], snapshot)
                 return None
 
             previous = entry.get("last_price_cny")
@@ -345,7 +375,7 @@ class PriceWatchStore:
             if current is not None and (lowest is None or current < lowest):
                 entry["lowest_price_cny"] = current
             if not reason:
-                self._save_locked()
+                self._save_entry_locked(entry["app_id"], snapshot)
                 return None
 
             event = {
@@ -362,7 +392,7 @@ class PriceWatchStore:
                 "at": entry["last_checked_at"],
             }
             entry["pending"] = event
-            self._save_locked()
+            self._save_entry_locked(entry["app_id"], snapshot)
             return copy.deepcopy(event)
 
     def acknowledge(self, events: list[dict]) -> None:
@@ -371,6 +401,7 @@ class PriceWatchStore:
             return
         with self._lock:
             now = _iso_now()
+            snapshot = copy.deepcopy(self._watches)
             for event in events:
                 if not isinstance(event, dict):
                     continue
@@ -384,7 +415,11 @@ class PriceWatchStore:
                 entry["last_notified_at"] = now
                 if event.get("reason") == "target":
                     entry["target_notified"] = True
-            self._save_locked()
+            try:
+                self._save_locked()
+            except OSError:
+                self._watches = snapshot
+                raise
 
     def remove(self, query: str) -> tuple[dict | None, list[dict]]:
         """按 AppID / 精确名称 / 唯一子串移除；多个命中时返回候选不删除。"""
@@ -411,6 +446,10 @@ class PriceWatchStore:
     def _pop_locked(self, app_id: str) -> dict | None:
         entry = self._watches.pop(app_id, None)
         if entry is not None:
-            self._save_locked()
+            try:
+                self._save_locked()
+            except OSError:
+                self._watches[app_id] = entry
+                raise
             return copy.deepcopy(entry)
         return None
